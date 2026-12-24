@@ -1,5 +1,7 @@
 # NostosKey
 
+**Alpha.11** adds an optional [paired client gateway](studio/CLIENTS.md). Use a synthetic vault to test Chrome extension sign-in, sync and shortcut autofill. Mobile coverage is limited to the browser layouts.
+
 A self-hosted password management lab. See [Studio setup](studio/README.md) for a separate installation.
 
 This fresh source tree uses `./nostoskey`, NK_ environment variables and a new browser session cookie. Use a fresh lab and keep previous installations and recovery tools together. Older encrypted tag and template labels remain readable.
@@ -54,7 +56,7 @@ See the [recovery walkthrough](RECOVERY.md), [trust boundaries](SECURITY.md) and
 
 ## V2 personal vaults
 
-In alpha.10, **Open V2 vault** opens the NostosKey editor and local Vault Health for supported personal logins and secure notes. Chromium with credentialless frames is required. Registration still uses the bundled client. See [V2 setup and copy limits](studio/README.md#v2-vaults) before testing. Alpha.7 uses the bundled client for all V2 access.
+In alpha.11, **Open V2 vault** opens the NostosKey editor and local Vault Health for supported personal logins and secure notes. Chromium with credentialless frames is required. Registration still uses the bundled client. See [V2 setup and copy limits](studio/README.md#v2-vaults) before testing. Alpha.7 uses the bundled client for all V2 access.
 
 ## AI assistants
 

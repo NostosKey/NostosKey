@@ -1,0 +1,30 @@
+# Explicit overlay for a synthetic stack only. Never publish on a LAN address.
+services:
+  clients:
+    image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    command: ["caddy","run","--config","/etc/caddy/clients.gateway","--adapter","caddyfile"]
+    environment:
+      CLIENT_HOST: ${CLIENT_HOST:?Client TLS hostname required}
+      VAULT_HOST: ${VAULT_HOST:?Vault hostname required}
+    ports: ["127.0.0.1:19443:9443"]
+    networks: [private, client_ingress]
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: {driver: "none"}
+    mem_limit: 192m
+    pids_limit: 64
+    tmpfs: ["/config:mode=0700,uid=10001", "/data:mode=0700,uid=10001", "/tmp:mode=1777,noexec,nosuid,nodev"]
+    volumes:
+      - ./studio/clients.gateway:/etc/caddy/clients.gateway:ro
+      - ./studio/clients.caddy:/etc/caddy/clients.caddy:ro
+      - ${CLIENT_PAIR_DIR:?Dedicated server files required}:/pair:ro
+networks:
+  # Docker does not publish ports on internal-only bridges. Keep this
+  # single-service ingress separate from the shared reverse proxy network.
+  client_ingress:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"

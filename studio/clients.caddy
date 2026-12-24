@@ -1,0 +1,41 @@
+# Only the optional client sidecar imports these routes. Require a dedicated
+# device CA, independent of the public certificate chain and workspace cookies.
+https://{$CLIENT_HOST}:9443 {
+ tls /pair/server.crt /pair/server.key {
+  client_auth {
+   mode require_and_verify
+   trust_pool file {
+    pem_file /pair/device-ca.crt
+   }
+  }
+ }
+ @browser {
+  header Origin *
+  not header_regexp Origin ^chrome-extension://[a-p]{32}$
+ }
+ @cookie header Cookie *
+ @read {
+  method GET
+  path /api/config /api/sync /api/accounts/profile /api/accounts/revision-date /api/devices/knowndevice /alive
+ }
+ @login {
+  method POST
+  path /identity/accounts/prelogin /identity/accounts/prelogin/password /identity/connect/token
+ }
+ route {
+  @unpaired expression `{http.request.tls.client.fingerprint} == ""`
+  respond @unpaired 403
+  respond @browser 403
+  respond @cookie 403
+  request_body {
+   max_size 128KB
+  }
+  handle @read {
+   import client_backend
+  }
+  handle @login {
+   import client_backend
+  }
+  respond 404
+ }
+}

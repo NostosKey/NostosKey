@@ -68,3 +68,7 @@ The disabled-by-default Caddy include lives behind the authenticated vault gate.
 ### Alpha.10 boundaries
 
 Explicit resume compares the entire current destination with supported source content before appending. It cannot establish source provenance or provide atomicity across servers. No MFA seed is transferred between accounts. Direct browser extension compatibility does not grant access through Studio. Agent Bridge is separate from the vault. Its optional one-use local probe creates synthetic material only. Review the [operator limits](agents/README.md#limits) before enabling it.
+
+### Alpha.11 paired devices
+
+The optional [client gateway](studio/CLIENTS.md) is a separate authentication boundary. A client certificate plus personal vault authentication permits sync without a workspace session. Use only a dedicated device CA with an isolated synthetic vault. The issuer can authorize any device and the device grant is independent of workspace permissions. A synced client can retain its cache. Revoking a workspace role, session or passkey does not remove that cache or revoke the certificate. Keep the profile disabled when testing the standard workspace and never expose the listener through the public proxy.

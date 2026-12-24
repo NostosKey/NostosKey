@@ -1,0 +1,15 @@
+{
+ admin off
+ auto_https off
+}
+(client_backend) {
+ reverse_proxy vault:8080 {
+  header_up -Cookie
+  header_up -X-Forwarded-For
+  header_up Host {$VAULT_HOST}
+  header_up X-Forwarded-Proto https
+  header_down -Set-Cookie
+  header_down Cache-Control no-store
+ }
+}
+import /etc/caddy/clients.caddy
