@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Run the NostosKey synthetic lab on a local Docker Engine."""
+
+import argparse
+import json
+import multiprocessing
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from lab.common import Failure
+from lab.profiles import load, report
+from lab.recovery import RecoverySet, write_once
+
+LAB = Path(__file__).resolve().parent / "lab"
+BROWSER = "nostoskey-local-browser:1.56.0-fido"
+WEB = LAB.parent / "tests/browser"
+VW = "vaultwarden/server@sha256:56a42f2a8c00a9cdc4ba9e4bcbbe752799d2fa602544b380aa487ca1013ff950"
+BAO = "openbao/openbao@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908"
+PYTHON = (
+    "python@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534"
+)
+
+
+def docker(*args, check=True, timeout=60, payload=None):
+    return subprocess.run(
+        ["docker", *args],
+        check=check,
+        timeout=timeout,
+        capture_output=True,
+        text=payload is None,
+        input=payload,
+    )
+
+
+def ready(vault):
+    for _ in range(40):
+        result = docker(
+            "exec",
+            vault,
+            "curl",
+            "-fsS",
+            "--max-time",
+            "2",
+            "--cacert",
+            "/data/cert.pem",
+            "https://127.0.0.1:8443/api/config",
+            check=False,
+        )
+        if result.returncode == 0 and "version" in json.loads(result.stdout):
+            return
+        time.sleep(0.25)
+    raise RuntimeError("Vaultwarden unavailable")
+
+
+def wait_for(browser, marker):
+    for _ in range(90):
+        if (
+            docker(
+                "exec", browser, "test", "-e", "/tmp/" + marker, check=False
+            ).returncode
+            == 0
+        ):
+            return
+        if (
+            docker("exec", browser, "test", "-e", "/tmp/failed", check=False).returncode
+            == 0
+        ):
+            raise RuntimeError(
+                "web vault check failed: "
+                + docker("exec", browser, "cat", "/tmp/failed").stdout
+            )
+        time.sleep(0.4)
+    raise RuntimeError("web vault timeout")
+
+
+def demo(web, environment, spec):
+    run_id = secrets.token_hex(16)
+    with (
+        tempfile.TemporaryDirectory(prefix="nk-archive-") as archive,
+        tempfile.TemporaryDirectory(dir="/dev/shm", prefix="nk-custodians-") as keys,
+        tempfile.TemporaryDirectory(dir="/dev/shm", prefix="nk-owner-") as owner,
+    ):
+        for recovering in (False, True):
+            # A fresh process has no access to the prior process's in-memory state.
+            job = multiprocessing.get_context("fork").Process(
+                target=phase,
+                args=(
+                    web,
+                    environment,
+                    recovering,
+                    archive,
+                    keys,
+                    owner,
+                    run_id,
+                    None if recovering else spec,
+                ),
+            )
+            start = time.monotonic()
+            job.start()
+            try:
+                job.join()
+            finally:
+                if job.is_alive():
+                    job.terminate()
+                    job.join()
+            if job.exitcode != 0:
+                raise RuntimeError("isolated phase failed")
+            if recovering:
+                print(
+                    f"PASS  independent recovery and checks in {time.monotonic() - start:.1f}s"
+                )
+            else:
+                print(
+                    "PASS  source containers and process removed before restore",
+                    flush=True,
+                )
+
+
+def phase(web, environment, recovering, archive, keys, owner, run_id, spec):
+    try:
+        exercise_phase(
+            web,
+            environment,
+            recovering,
+            RecoverySet(archive, keys, environment, run_id),
+            Path(owner),
+            spec,
+        )
+    except Exception as error:  # noqa: BLE001 - never include payloads or diagnostics
+        print(
+            "Phase failed:",
+            str(error) if isinstance(error, RuntimeError) else type(error).__name__,
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def exercise_phase(web, environment, recovering, bundle, owner, spec):
+    prefix = "nostoskey-" + secrets.token_hex(6)
+    print("Starting", prefix, "for demo/" + environment, flush=True)
+
+    def start(name, *args, network="none"):
+        full = prefix + "-" + name
+        docker(
+            "run",
+            "-d",
+            "--name",
+            full,
+            "--pull=never",
+            "--network",
+            network,
+            "--label",
+            "nostoskey.lab=" + prefix,
+            "--log-driver=none",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=128",
+            "--memory=512m",
+            "--ulimit",
+            "core=0",
+            *args,
+        )
+        return full
+
+    try:
+        vault = start(
+            "vault",
+            "--tmpfs",
+            "/data:mode=0700",
+            "-e",
+            "ROCKET_PORT=8443",
+            "-e",
+            "DOMAIN=https://localhost:8443",
+            "-e",
+            'ROCKET_TLS={certs="/data/cert.pem",key="/data/key.pem"}',
+            "-e",
+            "DISABLE_ICON_DOWNLOAD=true",
+            "-e",
+            "SIGNUPS_ALLOWED=" + ("true" if web and not recovering else "false"),
+            "-e",
+            "NK_RESTORE=" + str(int(recovering)),
+            "-v",
+            f"{LAB / 'start-vault.sh'}:/init.sh:ro",
+            VW,
+            "sh",
+            "/init.sh",
+        )
+
+        def service(name, modules, network="none", broker=False):
+            mounts = []
+            for module in ("common", *modules):
+                mounts.extend(
+                    ["-v", f"{LAB / (module + '.py')}:/app/lab/{module}.py:ro"]
+                )
+            uid = 0 if broker else 1001
+            permissions = ["--cap-add=SETUID", "--cap-add=SETGID"] if broker else []
+            return start(
+                name,
+                "--env",
+                "NK_LAB_ENV=" + environment,
+                "--read-only",
+                "--cap-drop=ALL",
+                *permissions,
+                "--user",
+                f"{uid}:{uid}",
+                "--tmpfs",
+                f"/private:mode=0700,uid={uid},gid={uid}",
+                *mounts,
+                PYTHON,
+                "sleep",
+                "480",
+                network=network,
+            )
+
+        admin = service("admin", ["admin", "configuration", "profiles"])
+        custody = service("custody", ["custody"])
+
+        def server(name):
+            return start(
+                name,
+                "--tmpfs",
+                "/lab:uid=100,gid=1000,mode=0700",
+                "-v",
+                f"{LAB / 'bao.hcl'}:/config.hcl:ro",
+                "--entrypoint",
+                "bao",
+                BAO,
+                "server",
+                "-config=/config.hcl",
+                network="container:" + admin,
+            )
+
+        def broker(name):
+            return service(
+                name, ["worker", "consumer"], network="container:" + admin, broker=True
+            )
+
+        def invoke(container, module, action, data=b""):
+            code = (
+                "import sys,runpy;sys.path.insert(0,'/app');runpy.run_module('lab."
+                + module
+                + "',run_name='__main__')"
+            )
+            result = docker(
+                "exec",
+                "-i",
+                container,
+                "python",
+                "-I",
+                "-B",
+                "-c",
+                code,
+                action,
+                check=False,
+                timeout=110,
+                payload=data,
+            )
+            if result.returncode:
+                raise RuntimeError(
+                    f"{module}/{action} failed: "
+                    + result.stderr.decode(errors="replace")[:100]
+                )
+            return result.stdout
+
+        def control(action, data=b""):
+            return invoke(admin, "admin", action, data)
+
+        def exercise(client):
+            return invoke(client, "worker", "run", control("issue"))
+
+        def seal_record(name, data):
+            encrypted = invoke(custody, "custody", "save", data)
+            bundle.save(name, encrypted, invoke(custody, "custody", "export-key"))
+
+        def read_record(name):
+            encrypted, key = parts[name]
+            invoke(custody, "custody", "load-key", key)
+            return invoke(custody, "custody", "open", encrypted)
+
+        def collect(node, phase):
+            raw = docker("exec", node, "cat", "/lab/audit.jsonl", payload=b"").stdout
+            invoke(custody, "custody", phase, raw)
+            if phase == "before":
+                seal_record("audit", raw)
+
+        if recovering:
+            parts = bundle.load()
+            db = read_record("vault")
+            if not db.startswith(b"SQLite format 3\x00"):
+                raise RuntimeError("invalid database backup")
+            docker(
+                "exec",
+                "-i",
+                vault,
+                "sh",
+                "-ec",
+                "umask 077; cat >/data/import && mv /data/import /data/db.sqlite3",
+                payload=db,
+            )
+            control("load-ledger", read_record("ledger"))
+            checkpoint = invoke(custody, "custody", "before", read_record("audit"))
+        bao = server("target" if recovering else "source")
+        ready(vault)
+        print("PASS  stock Vaultwarden ready on separate loopback", flush=True)
+        if web:
+            browser = start(
+                "browser",
+                "-e",
+                "NK_RESTORE=" + str(int(recovering)),
+                "--shm-size=256m",
+                "--tmpfs",
+                "/tmp:mode=1777",
+                "-v",
+                f"{WEB / 'locked.py'}:/locked.py:ro",
+                BROWSER,
+                "sleep",
+                "420",
+                network="container:" + vault,
+            )
+            if not recovering:
+                write_once(
+                    owner / "password", (secrets.token_urlsafe(27) + "aA1!").encode()
+                )
+            docker(
+                "exec",
+                "-i",
+                browser,
+                "sh",
+                "-ec",
+                "umask 077; cat >/tmp/password",
+                payload=(owner / "password").read_bytes(),
+            )
+            docker("exec", "-d", browser, "python", "-B", "/locked.py")
+            wait_for(browser, "locked")
+            print(
+                "PASS  restored web login, item contents and lock"
+                if recovering
+                else "PASS  synthetic web vault created and locked",
+                flush=True,
+            )
+        if not recovering:
+            control("init", json.dumps(spec).encode())
+            client = broker("broker")
+            handle = exercise(client)
+            print(
+                "PASS  isolated bootstrap, one-use AppRole, scoped reads and child credential isolation",
+                flush=True,
+            )
+            control("revoke", handle)
+            invoke(client, "worker", "denied")
+            print("PASS  revocation blocks launch", flush=True)
+            control("stage")
+            control("revoke", exercise(client))
+            control("resume")
+            control("revoke", exercise(client))
+            control("rollback")
+            control("revoke", exercise(client))
+            print(
+                "PASS  interrupted publish, stale CAS, idempotent retry and credential-safe rollback",
+                flush=True,
+            )
+            docker("container", "rm", "--force", client)
+            seal_record("raft", control("snapshot"))
+            control("rotate")
+            seal_record("ledger", control("ledger"))
+            collect(bao, "before")
+            docker("exec", vault, "/vaultwarden", "backup")
+            database = docker(
+                "exec", vault, "sh", "-ec", "cat /data/db_*.sqlite3", payload=b""
+            ).stdout
+            seal_record("vault", database)
+            bundle.commit()
+            print(
+                "PASS  independent encrypted database, snapshot, ledger and audit exports",
+                flush=True,
+            )
+        else:
+            control("restore", read_record("raft"))
+            print(
+                "PASS  fresh Raft restore, truncated archive rejection and post-snapshot revocation replay",
+                flush=True,
+            )
+            control("checkpoint", checkpoint)
+            client = broker("recovered")
+            control("revoke", exercise(client))
+            invoke(client, "worker", "denied")
+            exercise(client)
+            collect(bao, "after")
+            print(
+                "PASS  restored access boundaries and matching audit events from both servers",
+                flush=True,
+            )
+            control("seal")
+            invoke(client, "worker", "sealed")
+            print("PASS  sealed backend prevents a new launch")
+        ready(vault)
+        if web:
+            docker("exec", browser, "touch", "/tmp/finish")
+            wait_for(browser, "verified")
+            print("PASS  web vault remained locked")
+        if recovering:
+            print("PASS  Vaultwarden still available with OpenBao sealed")
+    finally:
+        remaining = docker("ps", "-aq", "--filter", "label=nostoskey.lab=" + prefix)
+        ids = remaining.stdout.split()
+        if ids:
+            docker("container", "rm", "--force", "--volumes", *ids)
+        if docker(
+            "ps", "-aq", "--filter", "label=nostoskey.lab=" + prefix
+        ).stdout.strip():
+            raise RuntimeError("lab cleanup incomplete: " + prefix)
+        print("Cleaned up", prefix)
+
+
+def main():
+    if sys.argv[1:] in (["ui"], ["ui-test"]):
+        from lab.isolated import run
+
+        return run(VW, PYTHON, BROWSER, sys.argv[1] == "ui-test")
+    if sys.argv[1:2] == ["factor"]:
+        from lab.isolated import console
+
+        return console(sys.argv[1:])
+    if sys.argv[1:2] == ["team"]:
+        from lab.team import cli
+
+        return cli(sys.argv[2:])
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Use ./nostoskey ui for the isolated web lab or ./nostoskey team --help for collaborative review.",
+    )
+    parser.add_argument("command", choices=["pull", "validate", "plan", "demo"])
+    parser.add_argument(
+        "--web", action="store_true", help="include the Chromium lock check"
+    )
+    parser.add_argument(
+        "--environment",
+        choices=["dev", "staging"],
+        default=None,
+        help="choose the synthetic configuration",
+    )
+    parser.add_argument(
+        "--spec",
+        type=Path,
+        help="synthetic project JSON (defaults to examples/project.json)",
+    )
+    parser.add_argument(
+        "--observed", type=Path, help="compare an observed synthetic base with plan"
+    )
+    parser.add_argument(
+        "--approved", type=Path, help="use an approved team database revision"
+    )
+    parser.add_argument("--revision", type=int)
+    parser.add_argument("--credential", type=Path)
+    args = parser.parse_args()
+    if (
+        args.approved is not None or args.revision is not None or args.credential
+    ) and not (
+        args.command == "demo"
+        and args.approved
+        and args.credential
+        and args.revision
+        and 0 < args.revision < 2**63
+        and args.environment
+        and not args.spec
+    ):
+        parser.error(
+            "use demo --approved DB --credential FILE --revision N --environment NAME without --spec"
+        )
+    if args.web and args.command not in ("pull", "demo"):
+        parser.error("--web requires pull or demo")
+    if args.environment and args.command == "validate":
+        parser.error("validate always checks all environments")
+    if args.observed and args.command != "plan":
+        parser.error("--observed requires plan")
+    if args.command == "pull" and (args.spec or args.environment):
+        parser.error("pull does not read configurations")
+    if (
+        args.command in ("plan", "demo")
+        and (args.spec or args.observed)
+        and not args.environment
+    ):
+        parser.error("choose --environment explicitly for custom fixtures")
+    if args.command != "pull":
+        if args.approved:
+            from lab.team import approved
+
+            spec = approved(
+                args.approved, args.revision, args.environment, args.credential
+            )
+        else:
+            spec = load(args.spec or LAB.parent / "examples" / "project.json")
+        if args.command == "validate":
+            print(
+                json.dumps(
+                    {
+                        "valid": True,
+                        "project": "demo",
+                        "environments": ["dev", "staging"],
+                    }
+                )
+            )
+            return
+        args.environment = args.environment or "dev"
+        if args.command == "plan":
+            preview = report(
+                spec, args.environment, load(args.observed) if args.observed else None
+            )
+            print(json.dumps(preview, indent=2))
+            if preview["blocked"]:
+                sys.exit(3)
+            return
+    if os.getenv("DOCKER_HOST") and not os.environ["DOCKER_HOST"].startswith("unix://"):
+        raise RuntimeError("remote Docker hosts are unsupported")
+    endpoint = docker(
+        "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"
+    ).stdout.strip()
+    if not endpoint.startswith("unix://"):
+        raise RuntimeError("use a local Unix-socket Docker context")
+    for image in (VW, BAO, PYTHON):
+        if args.command == "pull":
+            print("Pulling", image, flush=True)
+            docker("pull", image, timeout=600)
+        elif docker("image", "inspect", image, check=False).returncode:
+            raise RuntimeError("missing image, run ./nostoskey pull first")
+    if args.command == "demo":
+        if args.web and docker("image", "inspect", BROWSER, check=False).returncode:
+            raise RuntimeError("run ./nostoskey pull --web first")
+        with tempfile.TemporaryDirectory() as config:
+            # Do not forward Docker client proxy settings to the lab.
+            os.environ.pop("DOCKER_CONTEXT", None)
+            os.environ.update(DOCKER_HOST=endpoint, DOCKER_CONFIG=config)
+            demo(args.web, args.environment, spec)
+    elif args.web:
+        from lab.prepare_sdk import install
+        install()
+        print("Building the optional browser test image", flush=True)
+        docker("build", "-t", BROWSER, str(WEB), timeout=900)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        main()
+    except Failure as exc:
+        print("Invalid synthetic configuration:", exc, file=sys.stderr)
+        sys.exit(2)
+    except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+        print("Lab failed:", exc, file=sys.stderr)
+        sys.exit(1)

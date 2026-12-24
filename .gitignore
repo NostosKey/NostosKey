@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env*
+*.pem
+*.key
+*.sqlite*
+*.snap
+private/
+
+*.db
+*.db-*
+*.img
+
+*.??-id
+
+# Local first-run container data
+/state/
+/web/items/sdk/

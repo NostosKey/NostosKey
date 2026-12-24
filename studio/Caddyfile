@@ -1,0 +1,51 @@
+{
+ admin off
+ auto_https off
+}
+http://{$WORKSPACE_HOST}:8080 {
+ reverse_proxy workspace:8000
+}
+http://{$VAULT_HOST}:8080 {
+ @gate path /gate /gate.js /gate.css /favicon.ico /redeem
+ handle @gate {
+  reverse_proxy workspace:8000
+ }
+ @blocked path /admin* /metrics* /icons*
+ handle @blocked {
+  respond 404
+ }
+ handle {
+  forward_auth workspace:8000 {
+   uri /check
+   header_up -*
+   header_up Host {$VAULT_HOST}
+   header_up Cookie {http.request.header.Cookie}
+  }
+  import /etc/caddy/source.caddy
+  # Serve the pinned V2 client only behind the same workspace grant.
+  @modern {
+   path / /index.html
+   query client=v2
+  }
+  handle @modern {
+   rewrite * /
+   header +Content-Security-Policy "connect-src 'self'; img-src 'self' data: blob:; frame-src 'none'; form-action 'self'; object-src 'none'"
+   header Cache-Control "no-store"
+   reverse_proxy vault:8080 {
+    header_up -Cookie
+    header_up X-Forwarded-Proto https
+   }
+  }
+  @vaultHome {
+   path / /index.html
+   not query client=v2
+  }
+  handle @vaultHome {
+   redir /nk/index.html 302
+  }
+  reverse_proxy vault:8080 {
+   header_up -Cookie
+   header_up X-Forwarded-Proto https
+  }
+ }
+}
